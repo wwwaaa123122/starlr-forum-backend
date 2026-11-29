@@ -99,15 +99,19 @@ app.post('/prepare', async (c) => {
 
   if (body.mode === 'login') {
     const identifier = body.identifier!.toLowerCase();
-    // 与 /login 一致：账号级桶只按账号聚合（不能混入 IP 指纹，否则换 IP 即可绕过）
-    const accountRl = await consumeRateLimit(c.env, { bucket: 'login-acct', limit: 30, window: 600 }, identifier);
-    if (!accountRl.ok) throw errors.tooMany('该账号尝试次数过多，请稍后再试');
 
     const user = await c.env.DB.prepare(
       `SELECT id, username, username_raw, nickname, password_hash, status FROM users WHERE username = ? OR email = ? LIMIT 1`,
     )
       .bind(identifier, identifier)
       .first<{ id: string; username: string; username_raw: string; nickname: string | null; password_hash: string; status: string }>();
+
+    // 账号级桶按「解析出的账号 ID」聚合：用户名与邮箱是同一账号的两种写法，
+    // 按原始字符串聚合会让攻击者把同一账号的预算翻倍（换大小写/别名还能继续膨胀）。
+    // 账号不存在时按 identifier 的哈希聚合，保证仍然只有一份预算。
+    const accountKey = user ? `uid:${user.id}` : `id:${await sha256Hex(identifier)}`;
+    const accountRl = await consumeRateLimit(c.env, { bucket: 'login-acct', limit: 30, window: 600 }, accountKey);
+    if (!accountRl.ok) throw errors.tooMany('该账号尝试次数过多，请稍后再试');
 
     // 统一错误信息避免用户名枚举；无用户时仍执行一次哈希校验以均衡时序（与 /login 一致）
     if (!user) {

@@ -130,9 +130,9 @@ app.get('/feed.xml', async (c) => {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
 <channel>
-  <title>${SITE_NAME}</title>
+  <title>${escapeHtml(SITE_NAME)}</title>
   <link>${base}/</link>
-  <description>${SITE_TAGLINE}</description>
+  <description>${escapeHtml(SITE_TAGLINE)}</description>
   <language>zh-CN</language>
 ${items}
 </channel>
@@ -176,7 +176,7 @@ app.get('/', async (c) => {
           { '@context': 'https://schema.org', '@type': 'WebSite', name: SITE_NAME, url: `${base}/`, inLanguage: 'zh-CN', description: SITE_TAGLINE },
         ],
       },
-      bodyHtml: `<h1>${SITE_NAME}</h1><p>${SITE_TAGLINE}</p><ul>${list}</ul><p><a href="${base}/categories">浏览全部板块</a></p>`,
+      bodyHtml: `<h1>${escapeHtml(SITE_NAME)}</h1><p>${escapeHtml(SITE_TAGLINE)}</p><ul>${list}</ul><p><a href="${base}/categories">浏览全部板块</a></p>`,
     }),
   );
 });

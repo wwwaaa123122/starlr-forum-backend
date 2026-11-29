@@ -999,7 +999,9 @@ app.post('/reports/:id/resolve', requireRole('moderator', 'admin'), async (c) =>
     if (targetUserId === admin.id) throw errors.badRequest('不能对自己执行该操作');
     const t = await c.env.DB.prepare(`SELECT id, role FROM users WHERE id = ?`).bind(targetUserId).first<{ id: string; role: string }>();
     if (!t) throw errors.notFound('用户不存在');
-    if (t.role === 'admin') throw errors.forbidden('不能对该用户执行该操作');
+    // 只能处置普通用户：版主不得通过举报流程封禁/禁言其他版主、全站版主或管理员
+    // （历史上此处只挡 admin，单版版主可永久封禁其他版主 → 横向越权）
+    if (t.role !== 'user') throw errors.forbidden('只能对普通用户执行该操作');
 
     const expiresAt = body.action === 'ban' && body.days
       ? new Date(Date.now() + body.days * 86400_000).toISOString().slice(0, 19).replace('T', ' ')
@@ -1117,44 +1119,58 @@ app.post('/reports/:id/dismiss', requireRole('moderator', 'admin'), async (c) =>
 // ---------------- 浏览统计 ----------------
 app.get('/views', requireRole('moderator', 'admin'), async (c) => {
   const db = c.env.DB;
+  const me = c.get('user')!;
+  // 辖区过滤：单版版主只能看到自己版块的浏览数据（与 /posts、/replies、/reports 口径一致）。
+  // 历史实现无任何 WHERE，单版版主可拉取全站最近 50 条浏览明细（用户名 + 城市 + 设备）。
+  const scope = await moderationScope(c.env, me);
+  const scoped = scope !== '*';
+  const catFilter = scoped ? ` AND p.category_id IN (${scope.map(() => '?').join(',')})` : '';
+  const scopeParams = scoped ? scope : [];
+  const withScope = <T extends { bind: (...v: string[]) => T }>(stmt: T): T =>
+    (scoped ? stmt.bind(...scopeParams) : stmt);
 
   const [totalsRow, postTotalRow, dailyRows, topRows, recentRows] = await Promise.all([
-    db
-      .prepare(
+    withScope(
+      db.prepare(
         `SELECT
-           COUNT(*) FILTER (WHERE created_at >= datetime('now', 'start of day')) AS today,
-           COUNT(*) FILTER (WHERE created_at >= datetime('now', 'start of day', '-1 day') AND created_at < datetime('now', 'start of day')) AS yesterday,
-           COUNT(*) FILTER (WHERE created_at >= datetime('now', '-7 days')) AS week,
-           COUNT(*) FILTER (WHERE created_at >= datetime('now', '-30 days')) AS month
-         FROM view_events`,
-      )
-      .first<{ today: number; yesterday: number; week: number; month: number }>(),
-    db.prepare(`SELECT COALESCE(SUM(view_count), 0) AS total FROM posts WHERE is_deleted = 0`).first<{ total: number }>(),
-    db
-      .prepare(
-        `SELECT substr(created_at, 1, 10) AS date, COUNT(*) AS views
-         FROM view_events WHERE created_at >= datetime('now', '-13 days')
+           COUNT(*) FILTER (WHERE v.created_at >= datetime('now', 'start of day')) AS today,
+           COUNT(*) FILTER (WHERE v.created_at >= datetime('now', 'start of day', '-1 day') AND v.created_at < datetime('now', 'start of day')) AS yesterday,
+           COUNT(*) FILTER (WHERE v.created_at >= datetime('now', '-7 days')) AS week,
+           COUNT(*) FILTER (WHERE v.created_at >= datetime('now', '-30 days')) AS month
+         FROM view_events v JOIN posts p ON p.id = v.post_id
+         WHERE 1 = 1${catFilter}`,
+      ),
+    ).first<{ today: number; yesterday: number; week: number; month: number }>(),
+    withScope(
+      db.prepare(`SELECT COALESCE(SUM(p.view_count), 0) AS total FROM posts p WHERE p.is_deleted = 0${catFilter}`),
+    ).first<{ total: number }>(),
+    withScope(
+      db.prepare(
+        `SELECT substr(v.created_at, 1, 10) AS date, COUNT(*) AS views
+         FROM view_events v JOIN posts p ON p.id = v.post_id
+         WHERE v.created_at >= datetime('now', '-13 days')${catFilter}
          GROUP BY date ORDER BY date`,
-      )
-      .all<{ date: string; views: number }>(),
-    db
-      .prepare(
+      ),
+    ).all<{ date: string; views: number }>(),
+    withScope(
+      db.prepare(
         `SELECT v.post_id AS postId, p.title, COUNT(*) AS views
          FROM view_events v JOIN posts p ON p.id = v.post_id
-         WHERE v.created_at >= datetime('now', '-7 days')
+         WHERE v.created_at >= datetime('now', '-7 days')${catFilter}
          GROUP BY v.post_id ORDER BY views DESC LIMIT 10`,
-      )
-      .all<{ postId: string; title: string; views: number }>(),
-    db
-      .prepare(
+      ),
+    ).all<{ postId: string; title: string; views: number }>(),
+    withScope(
+      db.prepare(
         `SELECT v.id, v.post_id AS postId, p.title, v.country, v.city, v.colo, v.device,
                 v.user_id AS userId, u.username_raw AS userName, v.created_at AS createdAt
          FROM view_events v
          JOIN posts p ON p.id = v.post_id
          LEFT JOIN users u ON u.id = v.user_id
+         WHERE 1 = 1${catFilter}
          ORDER BY v.created_at DESC LIMIT 50`,
-      )
-      .all(),
+      ),
+    ).all(),
   ]);
 
   // 补齐 14 天空缺日期

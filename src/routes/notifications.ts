@@ -23,9 +23,10 @@ app.get('/', async (c) => {
 
   const conditions = ['n.user_id = ?'];
   if (unreadOnly === '1') conditions.push('n.is_read = 0');
+  // 已被版主删除的帖子不再回显标题（与帖子详情对非版主返回 404 的口径一致）
   const baseFrom = `FROM notifications n
      LEFT JOIN users actor ON actor.id = n.actor_id
-     LEFT JOIN posts p ON p.id = n.post_id`;
+     LEFT JOIN posts p ON p.id = n.post_id AND p.is_deleted = 0`;
 
   const countRow = await c.env.DB.prepare(`SELECT COUNT(*) AS total ${baseFrom} WHERE ${conditions.join(' AND ')}`)
     .bind(user.id)

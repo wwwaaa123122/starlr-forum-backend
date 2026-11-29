@@ -92,9 +92,10 @@ export interface PageMeta {
 function verifyMetas(cfg: SeoConfig, host: string): string {
   if (host !== cfg.canonical_host) return '';
   const tags: string[] = [];
-  if (cfg.baidu_verify) tags.push(`<meta name="baidu-site-verification" content="${cfg.baidu_verify}" />`);
-  if (cfg.google_verify) tags.push(`<meta name="google-site-verification" content="${cfg.google_verify}" />`);
-  if (cfg.bing_verify) tags.push(`<meta name="msvalidate.01" content="${cfg.bing_verify}" />`);
+  // 验证码与站点名同属后台可写配置，进 HTML 前一律转义（属性上下文）
+  if (cfg.baidu_verify) tags.push(`<meta name="baidu-site-verification" content="${escapeHtml(cfg.baidu_verify)}" />`);
+  if (cfg.google_verify) tags.push(`<meta name="google-site-verification" content="${escapeHtml(cfg.google_verify)}" />`);
+  if (cfg.bing_verify) tags.push(`<meta name="msvalidate.01" content="${escapeHtml(cfg.bing_verify)}" />`);
   return tags.join('\n  ');
 }
 
@@ -136,7 +137,7 @@ export function renderPage(opts: {
 <meta name="description" content="${safeDescription}" />
 ${robots}
 <link rel="canonical" href="${canonical}" />
-<meta property="og:site_name" content="${siteName}" />
+<meta property="og:site_name" content="${escapeHtml(siteName)}" />
 <meta property="og:type" content="${ogType}" />
 <meta property="og:title" content="${safeTitle}" />
 <meta property="og:description" content="${safeDescription}" />

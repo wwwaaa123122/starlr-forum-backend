@@ -43,6 +43,17 @@ app.post('/', requireAuth, async (c) => {
   }
   if (!exists) throw errors.notFound('举报目标不存在');
 
+  // 同一用户对同一目标的待处理举报只保留一条：
+  // 否则一个账号就能反复刷举报，每次都给最多 5 名 staff 发站内信 + 给管理员发一封邮件。
+  const dup = await c.env.DB.prepare(
+    `SELECT id FROM reports
+     WHERE reporter_id = ? AND target_type = ? AND target_id = ? AND status = 'pending'
+     LIMIT 1`,
+  )
+    .bind(user.id, body.targetType, body.targetId)
+    .first<{ id: string }>();
+  if (dup) return ok(c, { id: dup.id, duplicate: true }, { status: 200 });
+
   const reportId = newId(16);
   await c.env.DB.prepare(
     `INSERT INTO reports (id, reporter_id, target_type, target_id, reason, detail, status, created_at)

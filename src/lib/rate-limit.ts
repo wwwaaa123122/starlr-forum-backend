@@ -1,5 +1,6 @@
 /**
- * KV 限流（固定窗口计数器）。
+ * 限流（固定窗口计数器）。
+ * 计数落在 D1 的 rate_limits 表（见 migrations/0012），用单条 UPSERT 保证原子性；
  * 不同 API 使用不同 bucket 与阈值；键中不保存原始 IP（只保存 SHA-256 前缀指纹）。
  */
 import type { Env } from '../types';
@@ -67,16 +68,28 @@ export async function consumeRateLimit(
   const now = Math.floor(Date.now() / 1000);
   const windowStart = Math.floor(now / rule.window) * rule.window;
   const windowEnd = windowStart + rule.window;
-  const key = `rl:${rule.bucket}:${identifier}:${windowStart}`;
+  const key = `${rule.bucket}:${identifier}:${windowStart}`;
 
-  const current = await env.CACHE.get(key);
-  const count = current ? Number.parseInt(current, 10) || 0 : 0;
+  // 单条 UPSERT ... RETURNING：自增与读取在一条 SQL 内完成。
+  // D1 对同一数据库的写入串行化，因此并发请求不会读到同一个旧计数
+  // ——这正是 KV 版「读 → 判断 → 写」被并发击穿的根本原因。
+  const row = await env.DB.prepare(
+    `INSERT INTO rate_limits (key, count, expires_at) VALUES (?, 1, ?)
+     ON CONFLICT(key) DO UPDATE SET count = count + 1
+     RETURNING count`,
+  )
+    .bind(key, windowEnd + 60)
+    .first<{ count: number }>();
 
-  if (count >= rule.limit) {
-    return { ok: false, remaining: 0, resetSeconds: windowEnd - now };
+  const count = row?.count ?? 1;
+
+  // 惰性清理过期窗口（约 2% 的请求触发一次，避免每个请求都扫表）
+  if (Math.random() < 0.02) {
+    await env.DB.prepare(`DELETE FROM rate_limits WHERE expires_at < ?`).bind(now).run();
   }
 
-  // TTL 稍长于窗口，保证窗口内可累计
-  await env.CACHE.put(key, String(count + 1), { expirationTtl: rule.window + 60 });
-  return { ok: true, remaining: rule.limit - count - 1, resetSeconds: windowEnd - now };
+  if (count > rule.limit) {
+    return { ok: false, remaining: 0, resetSeconds: windowEnd - now };
+  }
+  return { ok: true, remaining: rule.limit - count, resetSeconds: windowEnd - now };
 }

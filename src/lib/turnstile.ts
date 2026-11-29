@@ -18,7 +18,16 @@ export async function verifyTurnstile(
   token: string | undefined,
   remoteIp?: string,
 ): Promise<TurnstileResult> {
-  if (env.TURNSTILE_DISABLED === 'true' || !env.TURNSTILE_SECRET_KEY) {
+  if (env.TURNSTILE_DISABLED === 'true') {
+    return { enforced: false, success: true };
+  }
+  if (!env.TURNSTILE_SECRET_KEY) {
+    // 配了 site key = 前端会渲染验证组件，此时缺 secret 属于配置错误：
+    // 必须拒绝，否则组件看起来在工作、服务端却静默放行（历史缺陷）。
+    // 两者都没配（自部署默认 / 纯 API 部署）才视为「未启用」。
+    if (env.TURNSTILE_SITE_KEY) {
+      return { enforced: true, success: false, reason: 'turnstile_secret_missing' };
+    }
     return { enforced: false, success: true };
   }
   if (!token) {
