@@ -7,7 +7,7 @@
     "dev": "wrangler dev --port 8787",
     "deploy": "wrangler deploy -c wrangler.prod.jsonc",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --passWithNoTests",
     "test:watch": "vitest",
     "setup": "node scripts/setup.mjs",
     "generate:keys": "node scripts/generate-jwt-keys.mjs",
