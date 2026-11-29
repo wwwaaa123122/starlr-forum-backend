@@ -23,3 +23,6 @@ wrangler.local.jsonc
 
 # 系统文件
 .DS_Store
+
+# 测试只在本地跑，不进仓库（test/ 目录保留在工作区）
+/test/
