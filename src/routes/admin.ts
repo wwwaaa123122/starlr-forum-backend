@@ -132,27 +132,29 @@ app.delete('/admins/:uid', requireAdmin, async (c) => {
 // 概览
 // ---------------------------------------------------------------
 app.get('/stats', async (c) => {
-  const counts = await c.env.DB.batch([
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM users WHERE status = 'active'`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM posts WHERE is_deleted = 0`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM replies WHERE is_deleted = 0`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM reports WHERE status = 'pending'`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM users WHERE status = 'banned'`),
-    c.env.DB.prepare(`SELECT COALESCE(SUM(view_count), 0) AS n FROM posts WHERE is_deleted = 0`),
+  // 计数 batch 与浏览量排行互不依赖，并行执行（减少一次 D1 往返）
+  const [counts, top] = await Promise.all([
+    c.env.DB.batch([
+      c.env.DB.prepare(`SELECT COUNT(*) AS n FROM users WHERE status = 'active'`),
+      c.env.DB.prepare(`SELECT COUNT(*) AS n FROM posts WHERE is_deleted = 0`),
+      c.env.DB.prepare(`SELECT COUNT(*) AS n FROM replies WHERE is_deleted = 0`),
+      c.env.DB.prepare(`SELECT COUNT(*) AS n FROM reports WHERE status = 'pending'`),
+      c.env.DB.prepare(`SELECT COUNT(*) AS n FROM users WHERE status = 'banned'`),
+      c.env.DB.prepare(`SELECT COALESCE(SUM(view_count), 0) AS n FROM posts WHERE is_deleted = 0`),
+    ]),
+    // 浏览量排行（被删帖除外）
+    c.env.DB.prepare(
+      `SELECT p.id, p.title, p.view_count AS viewCount, p.reply_count AS replyCount,
+              p.like_count AS likeCount, p.created_at AS createdAt, u.username_raw AS authorName, u.nickname AS authorNickname
+       FROM posts p JOIN users u ON u.id = p.author_id
+       WHERE p.is_deleted = 0
+       ORDER BY p.view_count DESC, p.created_at DESC
+       LIMIT 10`,
+    ).all(),
   ]);
   const [users, posts, replies, pendingReports, banned, views] = counts.map(
     (r) => (r.results?.[0] as { n?: number } | undefined)?.n ?? 0,
   );
-
-  // 浏览量排行（被删帖除外）
-  const top = await c.env.DB.prepare(
-    `SELECT p.id, p.title, p.view_count AS viewCount, p.reply_count AS replyCount,
-            p.like_count AS likeCount, p.created_at AS createdAt, u.username_raw AS authorName, u.nickname AS authorNickname
-     FROM posts p JOIN users u ON u.id = p.author_id
-     WHERE p.is_deleted = 0
-     ORDER BY p.view_count DESC, p.created_at DESC
-     LIMIT 10`,
-  ).all();
 
   return ok(c, {
     users,
@@ -190,26 +192,29 @@ app.get('/users', requireAdmin, async (c) => {
   }
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
-  const countRow = await c.env.DB.prepare(`SELECT COUNT(*) AS total FROM users ${whereSql}`)
-    .bind(...params)
-    .first<{ total: number }>();
-  const { results } = await c.env.DB.prepare(
-    `SELECT u.id, u.uid, u.username_raw AS username, u.email, u.nickname, u.role, u.status,
-            u.email_verified AS emailVerified, u.post_count AS postCount, u.reply_count AS replyCount,
-            u.created_at AS createdAt, u.last_login_at AS lastLoginAt,
-            (SELECT b.expires_at FROM bans b
-              WHERE b.user_id = u.id AND b.type = 'mute' AND b.lifted_at IS NULL
-                AND (b.expires_at IS NULL OR b.expires_at > datetime('now','utc'))
-              ORDER BY (b.expires_at IS NULL) DESC, b.created_at DESC, b.rowid DESC LIMIT 1) AS mutedUntil,
-            (SELECT b.expires_at IS NULL FROM bans b
-              WHERE b.user_id = u.id AND b.type = 'mute' AND b.lifted_at IS NULL
-                AND (b.expires_at IS NULL OR b.expires_at > datetime('now','utc'))
-              ORDER BY (b.expires_at IS NULL) DESC, b.created_at DESC, b.rowid DESC LIMIT 1) AS mutedPermanent
-     FROM users u ${whereSql} ORDER BY u.uid ASC LIMIT ? OFFSET ?`,
-  )
-    .bind(...params, pageSize, offset)
-    .all();
-  return ok(c, { users: results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0) });
+  // COUNT 与列表并行（原先串行两次 D1 往返）
+  const [countRow, listRes] = await Promise.all([
+    c.env.DB.prepare(`SELECT COUNT(*) AS total FROM users ${whereSql}`)
+      .bind(...params)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT u.id, u.uid, u.username_raw AS username, u.email, u.nickname, u.role, u.status,
+              u.email_verified AS emailVerified, u.post_count AS postCount, u.reply_count AS replyCount,
+              u.created_at AS createdAt, u.last_login_at AS lastLoginAt,
+              (SELECT b.expires_at FROM bans b
+                WHERE b.user_id = u.id AND b.type = 'mute' AND b.lifted_at IS NULL
+                  AND (b.expires_at IS NULL OR b.expires_at > datetime('now','utc'))
+                ORDER BY (b.expires_at IS NULL) DESC, b.created_at DESC, b.rowid DESC LIMIT 1) AS mutedUntil,
+              (SELECT b.expires_at IS NULL FROM bans b
+                WHERE b.user_id = u.id AND b.type = 'mute' AND b.lifted_at IS NULL
+                  AND (b.expires_at IS NULL OR b.expires_at > datetime('now','utc'))
+                ORDER BY (b.expires_at IS NULL) DESC, b.created_at DESC, b.rowid DESC LIMIT 1) AS mutedPermanent
+       FROM users u ${whereSql} ORDER BY u.uid ASC LIMIT ? OFFSET ?`,
+    )
+      .bind(...params, pageSize, offset)
+      .all(),
+  ]);
+  return ok(c, { users: listRes.results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0) });
 });
 
 const banSchema = z.object({
@@ -230,20 +235,18 @@ app.post('/users/:id/ban', requireAdmin, async (c) => {
   if (target.role === 'admin') throw errors.forbidden('不能封禁管理员');
 
   const expiresAt = body.days ? new Date(Date.now() + body.days * 86400_000).toISOString().slice(0, 19).replace('T', ' ') : null;
+  const now = nowIso();
+  // 封禁与撤销全部 Refresh Token 同一 batch 原子完成，避免中间态还能续期
   await c.env.DB.batch([
-    c.env.DB.prepare(`UPDATE users SET status = 'banned', updated_at = ? WHERE id = ?`).bind(nowIso(), userId),
+    c.env.DB.prepare(`UPDATE users SET status = 'banned', updated_at = ? WHERE id = ?`).bind(now, userId),
     c.env.DB.prepare(
       `INSERT INTO bans (id, user_id, type, reason, expires_at, created_by, created_at)
        VALUES (?, ?, 'ban', ?, ?, ?, ?)`,
-    ).bind(newId(16), userId, body.reason, expiresAt, admin.id, nowIso()),
+    ).bind(newId(16), userId, body.reason, expiresAt, admin.id, now),
+    c.env.DB.prepare(
+      `UPDATE refresh_tokens SET revoked_at = ?, revoked_reason = 'user_banned' WHERE user_id = ? AND revoked_at IS NULL`,
+    ).bind(now, userId),
   ]);
-
-  // 封禁即时生效：撤销其全部 Refresh Token
-  await c.env.DB.prepare(
-    `UPDATE refresh_tokens SET revoked_at = ?, revoked_reason = 'user_banned' WHERE user_id = ? AND revoked_at IS NULL`,
-  )
-    .bind(nowIso(), userId)
-    .run();
   await createNotification(c.env, { userId, type: 'moderation', content: `您的账号已被封禁：${body.reason}` });
   await writeAuditLog(c, { action: 'admin.user.ban', actorId: admin.id, targetType: 'user', targetId: userId, detail: `${body.reason} ${expiresAt ?? 'permanent'}` });
   return ok(c, { success: true });
@@ -482,20 +485,22 @@ app.get('/posts', requireRole('moderator', 'admin'), async (c) => {
     params.push(...scope);
   }
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const countRow = await c.env.DB.prepare(`SELECT COUNT(*) AS total FROM posts p ${whereSql}`)
-    .bind(...params)
-    .first<{ total: number }>();
-  const { results } = await c.env.DB.prepare(
-    `SELECT p.id, p.title, p.is_deleted AS isDeleted, p.is_pinned AS isPinned, p.is_featured AS isFeatured,
-            p.view_count AS viewCount, p.reply_count AS replyCount, p.created_at AS createdAt,
-            p.category_id AS categoryId,
-            u.username_raw AS authorName, u.nickname AS authorNickname, c.name AS categoryName
-     FROM posts p JOIN users u ON u.id = p.author_id JOIN categories c ON c.id = p.category_id
-     ${whereSql} ORDER BY p.created_at DESC LIMIT ? OFFSET ?`,
-  )
-    .bind(...params, pageSize, offset)
-    .all();
-  return ok(c, { posts: results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0), moderatorScope: scope === '*' ? null : scope });
+  const [countRow, listRes] = await Promise.all([
+    c.env.DB.prepare(`SELECT COUNT(*) AS total FROM posts p ${whereSql}`)
+      .bind(...params)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT p.id, p.title, p.is_deleted AS isDeleted, p.is_pinned AS isPinned, p.is_featured AS isFeatured,
+              p.view_count AS viewCount, p.reply_count AS replyCount, p.created_at AS createdAt,
+              p.category_id AS categoryId,
+              u.username_raw AS authorName, u.nickname AS authorNickname, c.name AS categoryName
+       FROM posts p JOIN users u ON u.id = p.author_id JOIN categories c ON c.id = p.category_id
+       ${whereSql} ORDER BY p.created_at DESC LIMIT ? OFFSET ?`,
+    )
+      .bind(...params, pageSize, offset)
+      .all(),
+  ]);
+  return ok(c, { posts: listRes.results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0), moderatorScope: scope === '*' ? null : scope });
 });
 
 const moderationAction = (action: 'pin' | 'unpin' | 'feature' | 'unfeature') =>
@@ -603,15 +608,15 @@ app.delete('/posts/:id', requireRole('moderator', 'admin'), async (c) => {
   if (post.is_deleted) throw errors.badRequest('帖子已处于删除状态');
   await assertCategoryScope(c.env, admin, post.category_id);
 
-  await c.env.DB.prepare(`UPDATE posts SET is_deleted = 1, deleted_at = ?, deleted_by = ? WHERE id = ?`)
-    .bind(nowIso(), admin.id, postId)
-    .run();
-  await c.env.DB.prepare(`UPDATE categories SET post_count = MAX(post_count - 1, 0) WHERE id = ?`)
-    .bind(post.category_id)
-    .run();
-  await c.env.DB.prepare(`UPDATE users SET post_count = MAX(post_count - 1, 0) WHERE id = ?`)
-    .bind(post.author_id)
-    .run();
+  await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE posts SET is_deleted = 1, deleted_at = ?, deleted_by = ? WHERE id = ?`).bind(
+      nowIso(),
+      admin.id,
+      postId,
+    ),
+    c.env.DB.prepare(`UPDATE categories SET post_count = MAX(post_count - 1, 0) WHERE id = ?`).bind(post.category_id),
+    c.env.DB.prepare(`UPDATE users SET post_count = MAX(post_count - 1, 0) WHERE id = ?`).bind(post.author_id),
+  ]);
   await invalidateCategoryCache(c);
   await createNotification(c.env, {
     userId: post.author_id,
@@ -636,20 +641,22 @@ app.get('/replies', requireRole('moderator', 'admin'), async (c) => {
   if (scope !== '*' && (scope as string[]).length === 0) {
     return ok(c, { replies: [], pagination: paginationMeta(page, pageSize, 0) });
   }
-  const countRow = await c.env.DB.prepare(
-    `SELECT COUNT(*) AS total FROM replies r JOIN posts p ON p.id = r.post_id ${scopeSql}`,
-  )
-    .bind(...scopeParams)
-    .first<{ total: number }>();
-  const { results } = await c.env.DB.prepare(
-    `SELECT r.id, r.content, r.is_deleted AS isDeleted, r.created_at AS createdAt,
-            u.username_raw AS authorName, u.nickname AS authorNickname, p.id AS postId, p.title AS postTitle
-     FROM replies r JOIN users u ON u.id = r.author_id JOIN posts p ON p.id = r.post_id
-     ${scopeSql} ORDER BY r.created_at DESC LIMIT ? OFFSET ?`,
-  )
-    .bind(...scopeParams, pageSize, offset)
-    .all();
-  return ok(c, { replies: results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0) });
+  const [countRow, listRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT COUNT(*) AS total FROM replies r JOIN posts p ON p.id = r.post_id ${scopeSql}`,
+    )
+      .bind(...scopeParams)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT r.id, r.content, r.is_deleted AS isDeleted, r.created_at AS createdAt,
+              u.username_raw AS authorName, u.nickname AS authorNickname, p.id AS postId, p.title AS postTitle
+       FROM replies r JOIN users u ON u.id = r.author_id JOIN posts p ON p.id = r.post_id
+       ${scopeSql} ORDER BY r.created_at DESC LIMIT ? OFFSET ?`,
+    )
+      .bind(...scopeParams, pageSize, offset)
+      .all(),
+  ]);
+  return ok(c, { replies: listRes.results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0) });
 });
 
 app.delete('/replies/:id', requireRole('moderator', 'admin'), async (c) => {
@@ -916,37 +923,39 @@ app.get('/reports', requireRole('moderator', 'admin'), async (c) => {
   }
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
-  const countRow = await c.env.DB.prepare(
-    `SELECT COUNT(*) AS total FROM reports r
-     LEFT JOIN posts p ON r.target_type = 'post' AND p.id = r.target_id
-     LEFT JOIN replies rp ON r.target_type = 'reply' AND rp.id = r.target_id
-     LEFT JOIN posts pp ON r.target_type = 'reply' AND pp.id = rp.post_id
-     ${whereSql}`,
-  )
-    .bind(...params)
-    .first<{ total: number }>();
-  const { results } = await c.env.DB.prepare(
-    `SELECT r.id, r.target_type AS targetType, r.target_id AS targetId, r.reason, r.detail,
-            r.status, r.resolution_note AS resolutionNote, r.created_at AS createdAt, r.handled_at AS handledAt,
-            ru.username_raw AS reporterName,
-            CASE r.target_type WHEN 'post' THEN p.title WHEN 'reply' THEN substr(rp.content, 1, 200) ELSE u2.username_raw END AS targetTitle,
-            CASE r.target_type WHEN 'post' THEN substr(p.content, 1, 200) WHEN 'reply' THEN substr(rp.content, 1, 200) ELSE '' END AS targetContent,
-            CASE r.target_type WHEN 'post' THEN pu.username_raw WHEN 'reply' THEN ru2.username_raw ELSE u2.username_raw END AS targetAuthorName,
-            CASE r.target_type WHEN 'post' THEN p.author_id WHEN 'reply' THEN rp.author_id ELSE r.target_id END AS targetUserId,
-            CASE r.target_type WHEN 'post' THEN p.is_deleted WHEN 'reply' THEN rp.is_deleted ELSE 0 END AS targetDeleted
-     FROM reports r
-     JOIN users ru ON ru.id = r.reporter_id
-     LEFT JOIN posts p ON r.target_type = 'post' AND p.id = r.target_id
-     LEFT JOIN replies rp ON r.target_type = 'reply' AND rp.id = r.target_id
-     LEFT JOIN users pu ON pu.id = p.author_id
-     LEFT JOIN users ru2 ON ru2.id = rp.author_id
-     LEFT JOIN users u2 ON r.target_type = 'user' AND u2.id = r.target_id
-     LEFT JOIN posts pp ON r.target_type = 'reply' AND pp.id = rp.post_id
-     ${whereSql} ORDER BY r.created_at DESC LIMIT ? OFFSET ?`,
-  )
-    .bind(...params, pageSize, offset)
-    .all();
-  return ok(c, { reports: results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0) });
+  const [countRow, listRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT COUNT(*) AS total FROM reports r
+       LEFT JOIN posts p ON r.target_type = 'post' AND p.id = r.target_id
+       LEFT JOIN replies rp ON r.target_type = 'reply' AND rp.id = r.target_id
+       LEFT JOIN posts pp ON r.target_type = 'reply' AND pp.id = rp.post_id
+       ${whereSql}`,
+    )
+      .bind(...params)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT r.id, r.target_type AS targetType, r.target_id AS targetId, r.reason, r.detail,
+              r.status, r.resolution_note AS resolutionNote, r.created_at AS createdAt, r.handled_at AS handledAt,
+              ru.username_raw AS reporterName,
+              CASE r.target_type WHEN 'post' THEN p.title WHEN 'reply' THEN substr(rp.content, 1, 200) ELSE u2.username_raw END AS targetTitle,
+              CASE r.target_type WHEN 'post' THEN substr(p.content, 1, 200) WHEN 'reply' THEN substr(rp.content, 1, 200) ELSE '' END AS targetContent,
+              CASE r.target_type WHEN 'post' THEN pu.username_raw WHEN 'reply' THEN ru2.username_raw ELSE u2.username_raw END AS targetAuthorName,
+              CASE r.target_type WHEN 'post' THEN p.author_id WHEN 'reply' THEN rp.author_id ELSE r.target_id END AS targetUserId,
+              CASE r.target_type WHEN 'post' THEN p.is_deleted WHEN 'reply' THEN rp.is_deleted ELSE 0 END AS targetDeleted
+       FROM reports r
+       JOIN users ru ON ru.id = r.reporter_id
+       LEFT JOIN posts p ON r.target_type = 'post' AND p.id = r.target_id
+       LEFT JOIN replies rp ON r.target_type = 'reply' AND rp.id = r.target_id
+       LEFT JOIN users pu ON pu.id = p.author_id
+       LEFT JOIN users ru2 ON ru2.id = rp.author_id
+       LEFT JOIN users u2 ON r.target_type = 'user' AND u2.id = r.target_id
+       LEFT JOIN posts pp ON r.target_type = 'reply' AND pp.id = rp.post_id
+       ${whereSql} ORDER BY r.created_at DESC LIMIT ? OFFSET ?`,
+    )
+      .bind(...params, pageSize, offset)
+      .all(),
+  ]);
+  return ok(c, { reports: listRes.results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0) });
 });
 
 const handleReportSchema = z.object({
@@ -1042,12 +1051,13 @@ app.post('/reports/:id/resolve', requireRole('moderator', 'admin'), async (c) =>
       const p = await c.env.DB.prepare(`SELECT category_id, author_id FROM posts WHERE id = ? AND is_deleted = 0`)
         .bind(target.targetId)
         .first<{ category_id: string; author_id: string }>();
-      await c.env.DB.prepare(`UPDATE posts SET is_deleted = 1, deleted_at = ?, deleted_by = ? WHERE id = ?`)
-        .bind(nowIso(), admin.id, target.targetId)
-        .run();
       if (p) {
-        await c.env.DB.prepare(`UPDATE categories SET post_count = MAX(post_count - 1, 0) WHERE id = ?`).bind(p.category_id).run();
-        await c.env.DB.prepare(`UPDATE users SET post_count = MAX(post_count - 1, 0) WHERE id = ?`).bind(p.author_id).run();
+        await c.env.DB.batch([
+          c.env.DB.prepare(`UPDATE posts SET is_deleted = 1, deleted_at = ?, deleted_by = ? WHERE id = ?`)
+            .bind(nowIso(), admin.id, target.targetId),
+          c.env.DB.prepare(`UPDATE categories SET post_count = MAX(post_count - 1, 0) WHERE id = ?`).bind(p.category_id),
+          c.env.DB.prepare(`UPDATE users SET post_count = MAX(post_count - 1, 0) WHERE id = ?`).bind(p.author_id),
+        ]);
         await invalidateCategoryCache(c);
       }
     } else if (target?.targetType === 'reply') {
@@ -1205,18 +1215,20 @@ app.get('/audit-logs', requireAdmin, async (c) => {
   const offset = (page - 1) * pageSize;
   const whereSql = action ? 'WHERE a.action = ?' : '';
   const params: unknown[] = action ? [action] : [];
-  const countRow = await c.env.DB.prepare(`SELECT COUNT(*) AS total FROM audit_logs a ${whereSql}`)
-    .bind(...params)
-    .first<{ total: number }>();
-  const { results } = await c.env.DB.prepare(
-    `SELECT a.id, a.action, a.target_type AS targetType, a.target_id AS targetId, a.detail, a.ip,
-            a.created_at AS createdAt, u.username_raw AS actorName
-     FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_id
-     ${whereSql} ORDER BY a.created_at DESC LIMIT ? OFFSET ?`,
-  )
-    .bind(...params, pageSize, offset)
-    .all();
-  return ok(c, { logs: results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0) });
+  const [countRow, listRes] = await Promise.all([
+    c.env.DB.prepare(`SELECT COUNT(*) AS total FROM audit_logs a ${whereSql}`)
+      .bind(...params)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT a.id, a.action, a.target_type AS targetType, a.target_id AS targetId, a.detail, a.ip,
+              a.created_at AS createdAt, u.username_raw AS actorName
+       FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_id
+       ${whereSql} ORDER BY a.created_at DESC LIMIT ? OFFSET ?`,
+    )
+      .bind(...params, pageSize, offset)
+      .all(),
+  ]);
+  return ok(c, { logs: listRes.results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0) });
 });
 
 export default app;
@@ -1240,24 +1252,27 @@ app.get('/seo-pushes', requireAdmin, async (c) => {
   if (channel) { conds.push('l.channel = ?'); params.push(channel); }
   if (status) { conds.push('l.status = ?'); params.push(status); }
   const whereSql = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
-  const countRow = await c.env.DB.prepare(`SELECT COUNT(*) AS total FROM seo_push_log l ${whereSql}`)
-    .bind(...params)
-    .first<{ total: number }>();
-  const { results } = await c.env.DB.prepare(
-    `SELECT l.id, l.post_id AS postId, l.url, l.channel, l.event, l.status, l.http_code AS httpCode,
-            l.attempts, l.message, l.created_at AS createdAt, p.title
-     FROM seo_push_log l LEFT JOIN posts p ON p.id = l.post_id
-     ${whereSql} ORDER BY l.created_at DESC LIMIT ? OFFSET ?`,
-  )
-    .bind(...params, pageSize, offset)
-    .all();
-  // 汇总：各渠道最近 24h 成功/失败
-  const stats = await c.env.DB.prepare(
-    `SELECT channel, status, COUNT(*) AS n FROM seo_push_log
-     WHERE created_at >= datetime('now', '-1 day') GROUP BY channel, status`,
-  ).all<{ channel: string; status: string; n: number }>();
+  // COUNT / 列表 / 24h 汇总三者互不依赖，并行执行
+  const [countRow, listRes, stats] = await Promise.all([
+    c.env.DB.prepare(`SELECT COUNT(*) AS total FROM seo_push_log l ${whereSql}`)
+      .bind(...params)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT l.id, l.post_id AS postId, l.url, l.channel, l.event, l.status, l.http_code AS httpCode,
+              l.attempts, l.message, l.created_at AS createdAt, p.title
+       FROM seo_push_log l LEFT JOIN posts p ON p.id = l.post_id
+       ${whereSql} ORDER BY l.created_at DESC LIMIT ? OFFSET ?`,
+    )
+      .bind(...params, pageSize, offset)
+      .all(),
+    // 汇总：各渠道最近 24h 成功/失败
+    c.env.DB.prepare(
+      `SELECT channel, status, COUNT(*) AS n FROM seo_push_log
+       WHERE created_at >= datetime('now', '-1 day') GROUP BY channel, status`,
+    ).all<{ channel: string; status: string; n: number }>(),
+  ]);
   return ok(c, {
-    logs: results ?? [],
+    logs: listRes.results ?? [],
     pagination: paginationMeta(page, pageSize, countRow?.total ?? 0),
     stats: stats.results ?? [],
   });

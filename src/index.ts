@@ -131,8 +131,8 @@ app.get('/api/health', (c) => c.json({ status: 'ok', time: new Date().toISOStrin
 // 公开站点配置（前端启动时获取 Turnstile site key 等）
 // TURNSTILE_DISABLED=true（本地开发）时不下发 site key，前端也就不渲染验证组件
 app.get('/api/config', async (c) => {
-  const setup = await getSetupConfig(c.env);
-  const site = await getSiteInfo(c.env);
+  // 两个 KV 读取互不依赖，并行以降低首屏配置接口延迟
+  const [setup, site] = await Promise.all([getSetupConfig(c.env), getSiteInfo(c.env)]);
   return c.json({
     siteName: site.siteName,
     siteTagline: site.siteTagline,

@@ -109,35 +109,27 @@ app.get('/', async (c) => {
     const like = `%${escapeLike(q)}%`;
     const uidMatch = /^\d{1,9}$/.test(q.trim()) ? Number.parseInt(q.trim(), 10) : -1;
     const userWhere = `status = 'active' AND (username LIKE ? ESCAPE '\\' OR nickname LIKE ? ESCAPE '\\' OR uid = ?)`;
-    const countRow = await c.env.DB.prepare(`SELECT COUNT(*) AS total FROM users WHERE ${userWhere}`)
-      .bind(like, like, uidMatch)
-      .first<{ total: number }>();
-    const { results } = await c.env.DB.prepare(
-      `SELECT id, uid, username_raw AS username, nickname, avatar_url AS avatarUrl, bio, role,
-              post_count AS postCount, reply_count AS replyCount, created_at AS createdAt
-       FROM users WHERE ${userWhere}
-       ORDER BY post_count DESC LIMIT ? OFFSET ?`,
-    )
-      .bind(like, like, uidMatch, pageSize, offset)
-      .all();
-    return ok(c, { users: results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0) });
+    // COUNT 与列表页并行（原先串行两次 D1 往返）
+    const [countRow, listRes] = await Promise.all([
+      c.env.DB.prepare(`SELECT COUNT(*) AS total FROM users WHERE ${userWhere}`)
+        .bind(like, like, uidMatch)
+        .first<{ total: number }>(),
+      c.env.DB.prepare(
+        `SELECT id, uid, username_raw AS username, nickname, avatar_url AS avatarUrl, bio, role,
+                post_count AS postCount, reply_count AS replyCount, created_at AS createdAt
+         FROM users WHERE ${userWhere}
+         ORDER BY post_count DESC LIMIT ? OFFSET ?`,
+      )
+        .bind(like, like, uidMatch, pageSize, offset)
+        .all(),
+    ]);
+    return ok(c, { users: listRes.results ?? [], pagination: paginationMeta(page, pageSize, countRow?.total ?? 0) });
   }
 
   // ---------- 帖子搜索 ----------
-  // FTS5 trigram 仅对 ≥3 字符关键词有效；先探测可用性
-  let useFts = false;
+  // FTS5 trigram 仅对 ≥3 字符关键词有效；直接执行，失败（能力不可用/查询异常）时回退 LIKE。
+  // 不再单独跑一次探测查询，且 COUNT 与列表并行 —— 从最多 4 次 D1 往返降为 2 次（含标签批量查询）。
   if (q.length >= 3) {
-    try {
-      await c.env.DB.prepare(`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? LIMIT 1`)
-        .bind(ftsPhrase(q))
-        .all();
-      useFts = true;
-    } catch {
-      useFts = false;
-    }
-  }
-
-  if (useFts) {
     try {
       const conditions = [`p.is_deleted = 0`, `p.rowid IN (SELECT rowid FROM posts_fts WHERE posts_fts MATCH ?)`];
       const params: unknown[] = [ftsPhrase(q)];
@@ -152,30 +144,30 @@ app.get('/', async (c) => {
         params.push(tag);
       }
       const baseFrom = `FROM posts p JOIN users u ON u.id = p.author_id JOIN categories c ON c.id = p.category_id JOIN posts_fts fts ON fts.rowid = p.rowid`;
-      const countRow = await c.env.DB.prepare(
-        `SELECT COUNT(*) AS total FROM posts p JOIN categories c ON c.id = p.category_id WHERE ${conditions.join(' AND ')}`,
-      )
-        .bind(...params)
-        .first<{ total: number }>();
       const orderBy =
         sort === 'new'
           ? 'p.created_at DESC'
           : sort === 'hot'
             ? `((p.like_count * 3 + p.reply_count * 2 + p.favorite_count * 2 + p.view_count / 10.0 + 1) / pow(MAX((julianday('now') - julianday(p.created_at)) * 24.0, 0.5), 1.2)) DESC, p.last_reply_at DESC`
             : 'rank';
-      const { results } = await c.env.DB.prepare(
-        `SELECT p.id, p.title, substr(p.content, 1, 200) AS excerpt,
-                p.reply_count AS replyCount, p.like_count AS likeCount, p.view_count AS viewCount,
-                p.favorite_count AS favoriteCount, p.is_pinned AS isPinned, p.is_featured AS isFeatured,
-                p.created_at AS createdAt, p.last_reply_at AS lastReplyAt, p.updated_at AS updatedAt, p.category_id AS categoryId,
-                u.id AS authorId, u.username_raw AS authorName, u.nickname AS authorNickname, u.avatar_url AS authorAvatar, u.uid AS authorUid, u.role AS authorRole,
-                c.name AS categoryName, c.slug AS categorySlug
-         ${baseFrom} WHERE ${conditions.join(' AND ')}
-         ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-      )
-        .bind(...params, pageSize, offset)
-        .all<PostSearchRow>();
-      const rows = results ?? [];
+      const [countRow, listRes] = await Promise.all([
+        c.env.DB.prepare(`SELECT COUNT(*) AS total ${baseFrom} WHERE ${conditions.join(' AND ')}`)
+          .bind(...params)
+          .first<{ total: number }>(),
+        c.env.DB.prepare(
+          `SELECT p.id, p.title, substr(p.content, 1, 200) AS excerpt,
+                  p.reply_count AS replyCount, p.like_count AS likeCount, p.view_count AS viewCount,
+                  p.favorite_count AS favoriteCount, p.is_pinned AS isPinned, p.is_featured AS isFeatured,
+                  p.created_at AS createdAt, p.last_reply_at AS lastReplyAt, p.updated_at AS updatedAt, p.category_id AS categoryId,
+                  u.id AS authorId, u.username_raw AS authorName, u.nickname AS authorNickname, u.avatar_url AS authorAvatar, u.uid AS authorUid, u.role AS authorRole,
+                  c.name AS categoryName, c.slug AS categorySlug
+           ${baseFrom} WHERE ${conditions.join(' AND ')}
+           ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+        )
+          .bind(...params, pageSize, offset)
+          .all<PostSearchRow>(),
+      ]);
+      const rows = listRes.results ?? [];
       const tagMap = await tagsForPosts(c.env, rows.map((r) => r.id));
       return ok(c, {
         posts: rows.map((r) => ({ ...r, tags: tagMap.get(r.id) ?? [] })),

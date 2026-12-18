@@ -28,25 +28,28 @@ app.get('/', async (c) => {
      LEFT JOIN users actor ON actor.id = n.actor_id
      LEFT JOIN posts p ON p.id = n.post_id AND p.is_deleted = 0`;
 
-  const countRow = await c.env.DB.prepare(`SELECT COUNT(*) AS total ${baseFrom} WHERE ${conditions.join(' AND ')}`)
-    .bind(user.id)
-    .first<{ total: number }>();
-  const { results } = await c.env.DB.prepare(
-    `SELECT n.id, n.type, n.post_id AS postId, n.reply_id AS replyId, n.content, n.is_read AS isRead,
-            n.created_at AS createdAt,
-            actor.username_raw AS actorName, actor.avatar_url AS actorAvatar,
-            p.title AS postTitle
-     ${baseFrom} WHERE ${conditions.join(' AND ')}
-     ORDER BY n.created_at DESC LIMIT ? OFFSET ?`,
-  )
-    .bind(user.id, pageSize, offset)
-    .all();
-
-  const unreadRow = await c.env.DB.prepare(
-    `SELECT COUNT(*) AS unread FROM notifications WHERE user_id = ? AND is_read = 0`,
-  )
-    .bind(user.id)
-    .first<{ unread: number }>();
+  // COUNT / 列表 / 未读数互不依赖：并行执行，减少 D1 往返（通知列表每 60s 轮询）
+  const [countRow, listRes, unreadRow] = await Promise.all([
+    c.env.DB.prepare(`SELECT COUNT(*) AS total ${baseFrom} WHERE ${conditions.join(' AND ')}`)
+      .bind(user.id)
+      .first<{ total: number }>(),
+    c.env.DB.prepare(
+      `SELECT n.id, n.type, n.post_id AS postId, n.reply_id AS replyId, n.content, n.is_read AS isRead,
+              n.created_at AS createdAt,
+              actor.username_raw AS actorName, actor.avatar_url AS actorAvatar,
+              p.title AS postTitle
+       ${baseFrom} WHERE ${conditions.join(' AND ')}
+       ORDER BY n.created_at DESC LIMIT ? OFFSET ?`,
+    )
+      .bind(user.id, pageSize, offset)
+      .all(),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) AS unread FROM notifications WHERE user_id = ? AND is_read = 0`,
+    )
+      .bind(user.id)
+      .first<{ unread: number }>(),
+  ]);
+  const results = listRes.results;
 
   return ok(c, {
     notifications: results ?? [],
